@@ -1,0 +1,54 @@
+# 바깥에서 본 파서 서버 감시 — 서버 컴퓨터가 통째로 멈추면 서버 안 감시(deploy/aws/watchdog.py)는 알릴 수 없다.
+# 10분마다 이 저장소의 index.html 이 가리키는 지금 터널 주소로 /api/health 를 부른다. 3번(1분 간격) 다 실패하면
+# 'down' 이슈를 열고 슬랙에 한 번, 다시 되면 이슈를 닫고 '다시 접속됨' 한 번. 이슈가 '지금 알린 상태'를 기억한다.
+# 슬랙 비밀값(저장소 Settings → Secrets): SLACK_ALERT_WEBHOOK_URL, 또는 SLACK_BOT_TOKEN + SLACK_ALERT_CHANNEL.
+# 공개 저장소라 Actions 분은 무료. 60일 동안 커밋이 없으면 GitHub 가 예약 실행을 멈추니 Actions 화면에서 다시 켠다.
+name: uptime
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions:
+  issues: write
+  contents: read
+concurrency: uptime
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SLACK_WEBHOOK: ${{ secrets.SLACK_ALERT_WEBHOOK_URL }}
+          SLACK_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL: ${{ secrets.SLACK_ALERT_CHANNEL }}
+        run: |
+          post() {
+            if [ -n "$SLACK_TOKEN" ]; then
+              curl -fsS -H "Authorization: Bearer $SLACK_TOKEN" -H 'Content-Type: application/json; charset=utf-8' \
+                -d "$(jq -n --arg c "$SLACK_CHANNEL" --arg t "$1" '{channel:$c,text:$t}')" https://slack.com/api/chat.postMessage
+            elif [ -n "$SLACK_WEBHOOK" ]; then
+              curl -fsS -H 'Content-Type: application/json' -d "$(jq -n --arg t "$1" '{text:$t}')" "$SLACK_WEBHOOK"
+            else
+              echo "슬랙 비밀값 없음 — $1"
+            fi
+          }
+          ok=
+          for i in 1 2 3; do
+            # Pages 화면은 몇 분 늦게 바뀔 수 있어 저장소 파일을 바로 읽는다
+            url=$(gh api "repos/$GH_REPO/contents/index.html" --jq .content | base64 -d | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | head -1)
+            if [ -n "$url" ] && curl -fsS --max-time 20 -o /dev/null "$url/api/health"; then ok=1; break; fi
+            [ "$i" = 3 ] || sleep 60
+          done
+          open=$(gh issue list --label down --state open --json number --jq '.[0].number // empty')
+          if [ -z "$ok" ] && [ -z "$open" ]; then
+            gh label create down --color B60205 2>/dev/null || true
+            gh issue create --label down --title "파서 서버 응답 없음 $(TZ=Asia/Seoul date '+%m/%d %H:%M')" \
+              --body "바깥에서 3번(1분 간격) 접속 실패: ${url:-주소 못 읽음}/api/health"
+            post "🔴 *[파서 서버]* 바깥에서 접속이 안 됨 (3번 실패) — 서버가 멈췄거나 팀 접속 주소가 끊김. 확인: ssh crew-aws"
+          elif [ -n "$ok" ] && [ -n "$open" ]; then
+            gh issue close "$open" -c "다시 접속됨"
+            post "✅ *[파서 서버]* 바깥에서 다시 접속됨"
+          fi
+          echo "접속 ${ok:-실패} / 열린 경보 ${open:-없음}"
